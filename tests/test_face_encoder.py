@@ -48,3 +48,18 @@ def test_sface_embedding_extraction_on_sample_image():
     assert emb is not None
     assert emb.shape == (128,)
     assert np.isclose(np.linalg.norm(emb), 1.0, atol=1e-4)
+
+
+def test_yunet_fallback_embedding_extraction():
+    sample = Path("known_faces/shayan.jpg")
+    if not sample.exists():
+        return
+    img = cv2.imread(str(sample))
+    encoder = FaceEncoder(video_mode=False, prefer_yunet=True)
+    assert encoder.backend == "yunet"
+    emb = encoder.encode_image(img)
+    assert emb is not None
+    assert emb.shape == (128,)
+    assert np.isclose(np.linalg.norm(emb), 1.0, atol=1e-4)
+    faces = encoder.encode_frame_all_faces(img)
+    assert len(faces) >= 1

@@ -22,6 +22,9 @@ class Settings:
     sface_model_path: Path = Path(
         os.getenv("SFACE_MODEL_PATH", BASE_DIR / "models" / "face_recognition_sface_2021dec.onnx")
     )
+    yunet_model_path: Path = Path(
+        os.getenv("YUNET_MODEL_PATH", BASE_DIR / "models" / "face_detection_yunet_2023mar.onnx")
+    )
 
     # Recognition & Liveness thresholds
     # SFace cosine similarity >= 0.363 is OpenCV's recommended match threshold

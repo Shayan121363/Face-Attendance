@@ -38,6 +38,10 @@ SFACE_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/"
     "face_recognition_sface/face_recognition_sface_2021dec.onnx"
 )
+YUNET_URL = (
+    "https://github.com/opencv/opencv_zoo/raw/main/models/"
+    "face_detection_yunet/face_detection_yunet_2023mar.onnx"
+)
 
 
 def _download_if_missing(url: str, path: Path, label: str) -> None:
@@ -185,7 +189,8 @@ class TemporalLivenessDetector:
 class FaceEncoder:
     """
     Face detection, 5-point affine alignment, and 128D deep CNN embedding extraction
-    using MediaPipe FaceLandmarker + OpenCV SFace (ONNX).
+    using MediaPipe FaceLandmarker + OpenCV SFace (ONNX), with automatic fallback to
+    OpenCV YuNet (FaceDetectorYN) on headless cloud environments.
     """
 
     def __init__(
@@ -193,24 +198,46 @@ class FaceEncoder:
         video_mode: bool = False,
         landmarker_path: Path = settings.landmarker_model_path,
         sface_path: Path = settings.sface_model_path,
+        yunet_path: Path = settings.yunet_model_path,
+        prefer_yunet: bool = False,
     ):
-        _download_if_missing(LANDMARKER_URL, landmarker_path, "MediaPipe FaceLandmarker")
         _download_if_missing(SFACE_URL, sface_path, "OpenCV SFace ONNX model")
-
-        running_mode = (
-            mp_vision.RunningMode.VIDEO if video_mode else mp_vision.RunningMode.IMAGE
-        )
-        self.video_mode = video_mode
-        options = mp_vision.FaceLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=str(landmarker_path)),
-            running_mode=running_mode,
-            num_faces=settings.max_faces,
-            min_face_detection_confidence=settings.min_detection_confidence,
-            min_tracking_confidence=settings.min_detection_confidence,
-        )
-        self.landmarker = mp_vision.FaceLandmarker.create_from_options(options)
         self.recognizer = cv2.FaceRecognizerSF.create(str(sface_path), "")
+        self.video_mode = video_mode
         self._last_timestamp_ms = 0
+        self.landmarker = None
+        self.yunet = None
+        self.backend = "mediapipe"
+
+        if not prefer_yunet:
+            try:
+                _download_if_missing(LANDMARKER_URL, landmarker_path, "MediaPipe FaceLandmarker")
+                running_mode = (
+                    mp_vision.RunningMode.VIDEO if video_mode else mp_vision.RunningMode.IMAGE
+                )
+                options = mp_vision.FaceLandmarkerOptions(
+                    base_options=BaseOptions(model_asset_path=str(landmarker_path)),
+                    running_mode=running_mode,
+                    num_faces=settings.max_faces,
+                    min_face_detection_confidence=settings.min_detection_confidence,
+                    min_tracking_confidence=settings.min_detection_confidence,
+                )
+                self.landmarker = mp_vision.FaceLandmarker.create_from_options(options)
+            except (OSError, ImportError, RuntimeError) as exc:
+                print(f"[warn] MediaPipe unavailable ({exc}); falling back to OpenCV YuNet.")
+                self.landmarker = None
+
+        if self.landmarker is None:
+            _download_if_missing(YUNET_URL, yunet_path, "OpenCV YuNet ONNX model")
+            self.yunet = cv2.FaceDetectorYN.create(
+                str(yunet_path),
+                "",
+                (320, 320),
+                score_threshold=settings.min_detection_confidence,
+                nms_threshold=0.3,
+                top_k=settings.max_faces,
+            )
+            self.backend = "yunet"
 
     def _detect(self, image_bgr: np.ndarray, timestamp_ms: Optional[int] = None):
         rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
@@ -224,9 +251,15 @@ class FaceEncoder:
             return self.landmarker.detect_for_video(mp_image, timestamp_ms)
         return self.landmarker.detect(mp_image)
 
-    def _extract_embedding(self, image_bgr: np.ndarray, landmarks) -> np.ndarray:
+    def _detect_yunet(self, image_bgr: np.ndarray) -> List[np.ndarray]:
         h, w = image_bgr.shape[:2]
-        pts5 = extract_5pt_landmarks(landmarks, w, h)
+        self.yunet.setInputSize((w, h))
+        _, faces = self.yunet.detect(image_bgr)
+        if faces is None:
+            return []
+        return [row for row in faces]
+
+    def _extract_embedding_from_5pt(self, image_bgr: np.ndarray, pts5: np.ndarray) -> np.ndarray:
         aligned = align_face_5pt(image_bgr, pts5, output_size=(112, 112))
         feat = self.recognizer.feature(aligned).flatten().astype(np.float32)
         norm = float(np.linalg.norm(feat))
@@ -234,10 +267,22 @@ class FaceEncoder:
             feat = feat / norm
         return feat
 
+    def _extract_embedding(self, image_bgr: np.ndarray, landmarks) -> np.ndarray:
+        h, w = image_bgr.shape[:2]
+        pts5 = extract_5pt_landmarks(landmarks, w, h)
+        return self._extract_embedding_from_5pt(image_bgr, pts5)
+
     def encode_image(self, image_bgr: np.ndarray) -> Optional[np.ndarray]:
         """Extracts a 128D L2-normalized SFace embedding for the primary face."""
         if image_bgr is None or image_bgr.size == 0:
             return None
+        if self.backend == "yunet":
+            yunet_faces = self._detect_yunet(image_bgr)
+            if not yunet_faces:
+                return None
+            pts5 = yunet_faces[0][4:14].reshape(5, 2).astype(np.float32)
+            return self._extract_embedding_from_5pt(image_bgr, pts5)
+
         result = self._detect(image_bgr)
         if not result.face_landmarks:
             return None
@@ -250,11 +295,37 @@ class FaceEncoder:
         if image_bgr is None or image_bgr.size == 0:
             return []
         h, w = image_bgr.shape[:2]
+
+        if self.backend == "yunet":
+            faces: List[DetectedFace] = []
+            for row in self._detect_yunet(image_bgr):
+                x, y, bw, bh = row[:4]
+                pts5 = row[4:14].reshape(5, 2).astype(np.float32)
+                embedding = self._extract_embedding_from_5pt(image_bgr, pts5)
+                bbox = (
+                    max(0, int(x)),
+                    max(0, int(y)),
+                    min(w, int(x + bw)),
+                    min(h, int(y + bh)),
+                )
+                nose_xy = (float(pts5[2][0]), float(pts5[2][1]))
+                faces.append(
+                    DetectedFace(
+                        embedding=embedding,
+                        bbox=bbox,
+                        avg_ear=0.28,
+                        left_ear=0.28,
+                        right_ear=0.28,
+                        nose_xy=nose_xy,
+                    )
+                )
+            return faces
+
         result = self._detect(image_bgr, timestamp_ms=timestamp_ms)
         if not result.face_landmarks:
             return []
 
-        faces: List[DetectedFace] = []
+        faces = []
         for landmarks in result.face_landmarks:
             embedding = self._extract_embedding(image_bgr, landmarks)
             pts = np.array([[lm.x * w, lm.y * h] for lm in landmarks], dtype=np.float32)
