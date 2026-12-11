@@ -1,0 +1,9 @@
+.venv/
+.idea/
+__pycache__/
+*.pyc
+*.db
+*.csv
+known_faces_db.json
+models/*.onnx
+.pytest_cache/
